@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Redmi 2 (wt88047/wt86047, MSM8916) board parameters for the iOS 6.1.3 port.
+
+Host-side only.  This tool never touches a phone: it parses files the user
+already has (a stock DTB, a QCDT/dt.img, the first sectors of an eMMC GPT
+dump, an SD-card image header) and checks them against the layout the
+surnia iOS 6 shim (icey9527/iOS-Surnia) already proves on hardware.
+
+What it encodes, and why:
+
+* RAM: surnia gives the 32-bit kernel one contiguous window
+  [0xA0000000, 0xA0000000+510MiB) with 1 MiB of pram and the 1 MiB
+  persistent log above it, ending exactly at 0xC0000000.  510 MiB is not
+  arbitrary: the entry code's identity section sits at physBase, and
+  xnu_plan_hole() requires it to stay outside the linear window
+  [0x80000000, 0x80000000+memSize), i.e. memSize < 0x20000000.
+  A 2 GiB Redmi 2 therefore does *not* get a bigger kernel window by
+  default; the RAM above 0xC0000000 is reported as unused until a layout
+  that survives the identity-section rule is proven.  A 1 GiB wt88047
+  gets exactly the surnia window, provided no fixed carve-out intrudes.
+* QCDT: LK, not the shim, matches board-id.  The stock QCDT must be
+  carried over verbatim (surnia_bootimg.py does this; extract-qcdt.py /
+  inject-qcdt.py on the port-workspace branch do it for this phone).
+  `qcdt-build` exists only to rebuild a table from loose DTBs the way
+  dtbTool does (cross product of qcom,msm-id and qcom,board-id pairs),
+  and to make the matching keys inspectable before a boot image is made.
+* eMMC: partitions are found by GPT name, never by hardcoded LBA.  This
+  phone's table has already been repartitioned once (system shrunk to
+  100 MiB, userdata grown to 14,254 MiB, userdata start LBA 1585312;
+  stock was start LBA 3670016 / 11,742 MiB), and a 1 GiB/8 GiB wt88047
+  will differ again.  Writes, if ever enabled, stay fenced to userdata
+  exactly as patch 0142 fences them for iOS 16.
+
+Subcommands: dtb, qcdt-info, qcdt-build, qcdt-select, ram-plan, gpt-info.
+See docs/ios6-wt88047-ram-emmc-qcdt.md for the parameter table and the
+on-device reconnaissance checklist.
+"""
+import argparse
+import struct
+import sys
+import zlib
+
+# ---- board profile (sources in docs/ios6-wt88047-ram-emmc-qcdt.md) ----
+DRAM_BASE = 0x80000000
+KERNEL_ADDR = 0x80008000          # both stock boot images
+RAMDISK_ADDR = 0x82000000         # header value; CAF LK also forces this
+TAGS_ADDR_HEADER = 0x80000100     # header value on both; LK force unknown here
+PAGE_SIZE = 2048
+SPLASH_BASE, SPLASH_SIZE = 0x83000000, 0x1400000   # cont_splash_mem, 20 MiB
+PAYLOAD_END = SPLASH_BASE         # ramdisk payload must end below splash
+
+# Surnia-proven iOS 6 kernel window (shim/include/xnu.h: XNU_BIG_BASE,
+# XNU_PRAM_SIZE; shim/src/main.c: PLOG_BASE/PLOG_SIZE).
+XNU_PHYS_BASE = 0xA0000000
+XNU_MEM_SIZE = 0x1FE00000         # 510 MiB
+XNU_PRAM_SIZE = 0x100000
+PLOG_BASE, PLOG_SIZE = 0xBFF00000, 0x100000
+# The one reserved hole surnia's kernel steps over (holeskip hook).
+SURNIA_HOLE = (0xAEFF1000, 0xAF080000)
+
+# Fixed carve-outs in the wt86047 stock DTB (board/dtb_0_msm8916.dtb on
+# port-workspace; /memory children with a non-zero base).  Dynamic
+# (base 0) pools -- mba_mem 2 MiB, secure_mem 109 MiB, venus_qseecom_mem
+# 18 MiB (limit 0x90000000), audio_mem ~3 MiB -- are placed by Linux at
+# boot; nothing owns them before Linux runs, so they are not busy here,
+# matching surnia shim/src/fdt.c.
+WT88047_CARVEOUTS = (
+    (SPLASH_BASE, SPLASH_SIZE, "cont_splash_mem"),
+    (0x86000000, 0x800000, "external_image_mem"),
+    (0x86800000, 0x5600000, "modem_adsp_mem"),
+    (0x8BE00000, 0x600000, "peripheral_mem"),
+    (0x8C400000, 0x100000, "pstore_reserve_mem"),
+)
+
+# QCDT entries in the wt86047 stock boot.img (3 DTBs, dt_size 0xC6000).
+# (msm-id, board-id variant, subtype) per DTB; soc_rev comes from the
+# second cell of each qcom,msm-id pair.
+KNOWN_DTBS = (
+    {"msm_id": (206, 248, 249, 250), "board_id": (0x1000B, 0x1010B, 0x3010B),
+     "subtype": 12, "model": "MSM 8916 QRD SKUI"},
+    {"msm_id": (206, 248, 249, 250), "board_id": (0x1000B, 0x1010B, 0x3010B),
+     "subtype": 13, "model": "MSM 8916 QRD SKUI"},
+    {"msm_id": (239,), "board_id": (0x1000B, 0x2000B),
+     "subtype": 11, "model": "MSM8939v3.0 QRD SKUK"},
+)
+
+
+def _align(n, a):
+    return (n + a - 1) // a * a
+
+
+# ---------------------------------------------------------------- FDT ----
+FDT_MAGIC = 0xD00DFEED
+
+
+class FdtError(ValueError):
+    pass
+
+
+def parse_fdt(blob):
+    """Root identity, /memory banks + carve-outs, /chosen initrd/bootargs.
+
+    qcom,msm-id and qcom,board-id are *pairs* of cells -- (id, soc_rev)
+    and (variant, subtype).  surnia's dt_parse() flattens the first four
+    cells, which truncates this phone's three board-id pairs; this
+    parser keeps the pairs whole.
+    """
+    if len(blob) < 40 or struct.unpack_from(">I", blob, 0)[0] != FDT_MAGIC:
+        raise FdtError("not an FDT blob")
+    (magic, total, off_struct, off_strings, off_rsv, _ver, _compat,
+     _bootcpu, size_strings, size_struct) = struct.unpack_from(">10I", blob, 0)
+    if total > len(blob) or off_struct + size_struct > total:
+        raise FdtError("FDT totalsize/struct block out of bounds")
+    strings = blob[off_strings:off_strings + size_strings]
+
+    def string(off):
+        end = strings.find(b"\0", off)
+        if end < 0:
+            raise FdtError("bad string offset")
+        return strings[off:end].decode("utf-8", "replace")
+
+    info = {"model": "", "compatible": [], "msm_id": [], "board_id": [],
+            "ram": [], "carveouts": [], "dynamic": [], "initrd": None,
+            "bootargs": "", "totalsize": total}
+    path, props = [], []
+    pos = off_struct
+    while pos < off_struct + size_struct:
+        tok, = struct.unpack_from(">I", blob, pos)
+        pos += 4
+        if tok == 1:  # BEGIN_NODE
+            end = blob.find(b"\0", pos)
+            path.append(blob[pos:end].decode("utf-8", "replace"))
+            props.append({})
+            pos = (end + 4) & ~3
+        elif tok == 2:  # END_NODE
+            node_props = props.pop()
+            name = path.pop()
+            parent = "/" + "/".join(p for p in path if p)
+            _fdt_node(info, parent, name, node_props)
+        elif tok == 3:  # PROP
+            ln, name_off = struct.unpack_from(">II", blob, pos)
+            pos += 8
+            props[-1][string(name_off)] = blob[pos:pos + ln]
+            pos = (pos + ln + 3) & ~3
+        elif tok == 4:  # NOP
+            pass
+        elif tok == 9:  # END
+            break
+        else:
+            raise FdtError(f"bad FDT token {tok} at {pos - 4:#x}")
+    # memreserve map
+    pos = off_rsv
+    while pos + 16 <= total:
+        addr, size = struct.unpack_from(">QQ", blob, pos)
+        pos += 16
+        if addr == 0 and size == 0:
+            break
+        info["carveouts"].append((addr, size, "memreserve"))
+    return info
+
+
+def _cells(raw):
+    return list(struct.unpack(">%dI" % (len(raw) // 4), raw[:len(raw) // 4 * 4]))
+
+
+def _pairs(raw):
+    c = _cells(raw)
+    return [(c[i], c[i + 1]) for i in range(0, len(c) - 1, 2)]
+
+
+def _regs(raw, ac=2, sc=2):
+    c = _cells(raw)
+    out = []
+    step = ac + sc
+    for i in range(0, len(c) - step + 1, step):
+        base = 0
+        for v in c[i:i + ac]:
+            base = (base << 32) | v
+        size = 0
+        for v in c[i + ac:i + step]:
+            size = (size << 32) | v
+        if size:
+            out.append((base, size))
+    return out
+
+
+def _fdt_node(info, parent, name, props):
+    if parent == "/" and name == "":
+        info["model"] = props.get("model", b"").rstrip(b"\0").decode("utf-8", "replace")
+        info["compatible"] = [s for s in props.get("compatible", b"")
+                              .decode("utf-8", "replace").split("\0") if s]
+        info["msm_id"] = _pairs(props.get("qcom,msm-id", b""))
+        info["board_id"] = _pairs(props.get("qcom,board-id", b""))
+    elif parent == "/" and name.startswith("memory"):
+        # LK rewrites this from the SMEM RAM partition table; the stock
+        # DTB carries <0 0 0 0>, so an empty list means "ask the phone".
+        info["ram"] = [(b, s) for b, s in _regs(props.get("reg", b"")) if b]
+    elif parent in ("/memory", "/reserved-memory"):
+        if props.get("status", b"").rstrip(b"\0") in (b"disabled", b"fail"):
+            return
+        label = props.get("label", b"").rstrip(b"\0").decode("utf-8", "replace") or name
+        for base, size in _regs(props.get("reg", b"")):
+            if base == 0:
+                info["dynamic"].append((size, label))
+            else:
+                info["carveouts"].append((base, size, label))
+    elif parent == "/" and name == "chosen":
+        info["bootargs"] = props.get("bootargs", b"").rstrip(b"\0").decode("utf-8", "replace")
+        start = _cells(props.get("linux,initrd-start", b""))
+        end = _cells(props.get("linux,initrd-end", b""))
+        if start and end:
+            s = (start[0] << 32 | start[1]) if len(start) > 1 else start[0]
+            e = (end[0] << 32 | end[1]) if len(end) > 1 else end[0]
+            if e > s:
+                info["initrd"] = (s, e)
+
+
+# --------------------------------------------------------------- QCDT ----
+QCDT_WORDS = {1: 5, 2: 6, 3: 10}
+
+
+def parse_qcdt(blob):
+    """Entries of a Qualcomm dt.img (QCDT v1-v3), surnia_bootimg.py layout."""
+    if blob[:4] != b"QCDT":
+        raise ValueError("not a QCDT table")
+    version, count = struct.unpack_from("<II", blob, 4)
+    words = QCDT_WORDS.get(version)
+    if words is None:
+        raise ValueError(f"unknown QCDT version {version}")
+    if 12 + 4 * words * count > len(blob):
+        raise ValueError("QCDT entry table out of bounds")
+    out = []
+    for i in range(count):
+        w = struct.unpack_from("<%dI" % words, blob, 12 + 4 * words * i)
+        ent = {"platform_id": w[0], "variant_id": w[1],
+               "offset": w[-2], "size": w[-1]}
+        if version >= 2:
+            ent["subtype"], ent["soc_rev"] = w[2], w[3]
+        else:
+            ent["subtype"], ent["soc_rev"] = 0, w[2]
+        if ent["offset"] + ent["size"] > len(blob):
+            raise ValueError(f"QCDT entry {i} DTB out of bounds")
+        out.append(ent)
+    return version, out
+
+
+def qcdt_dtb(blob, ent):
+    dtb = blob[ent["offset"]:ent["offset"] + ent["size"]]
+    if len(dtb) < 8 or struct.unpack_from(">I", dtb, 0)[0] != FDT_MAGIC:
+        raise ValueError("QCDT entry does not point at an FDT blob")
+    return dtb
+
+
+def build_qcdt(dtbs, page=PAGE_SIZE):
+    """QCDT v2 from loose DTBs, dtbTool-style cross product of the pairs.
+
+    Prefer carrying the stock QCDT over verbatim; this is for rebuilding
+    after a DTB edit (e.g. the lk2nd spin-table node) when the original
+    table is unavailable.  Duplicate keys pointing at different DTBs are
+    an error, not a coin flip for LK.
+    """
+    entries, seen = [], {}
+    for idx, dtb in enumerate(dtbs):
+        info = parse_fdt(dtb)
+        if not info["msm_id"] or not info["board_id"]:
+            raise ValueError(f"DTB {idx} lacks qcom,msm-id/qcom,board-id")
+        for platform_id, soc_rev in info["msm_id"]:
+            for variant_id, subtype in info["board_id"]:
+                key = (platform_id, variant_id, subtype, soc_rev)
+                if key in seen and seen[key] != idx:
+                    raise ValueError(f"duplicate QCDT key {key} for DTBs "
+                                     f"{seen[key]} and {idx}")
+                if key not in seen:
+                    seen[key] = idx
+                    entries.append((key, idx))
+    entries.sort()
+    header = 12 + 24 * len(entries)
+    offsets, pos = [], _align(header, page)
+    for dtb in dtbs:
+        offsets.append(pos)
+        pos += _align(len(dtb), page)
+    out = bytearray(struct.pack("<4sII", b"QCDT", 2, len(entries)))
+    for (platform_id, variant_id, subtype, soc_rev), idx in entries:
+        out += struct.pack("<6I", platform_id, variant_id, subtype,
+                           soc_rev, offsets[idx], len(dtbs[idx]))
+    for idx, dtb in enumerate(dtbs):
+        out += b"\0" * (offsets[idx] - len(out)) + dtb
+    out += b"\0" * (_align(len(out), page) - len(out))
+    return bytes(out)
+
+
+def select_qcdt(blob, platform_id, variant_id, subtype=None, soc_rev=None):
+    """Exact-key candidates LK would have to choose from.
+
+    LK reads platform/variant/subtype from SMEM board info; until those
+    are read on the actual phone this only narrows the table, it does
+    not guess.  Returns entries matching every key given.
+    """
+    _version, entries = parse_qcdt(blob)
+    return [e for e in entries
+            if e["platform_id"] == platform_id
+            and e["variant_id"] == variant_id
+            and (subtype is None or e["subtype"] == subtype)
+            and (soc_rev is None or e["soc_rev"] == soc_rev)]
+
+
+# ------------------------------------------------------------ RAM plan ----
+def _overlaps(a, a_size, b, b_size):
+    return a < b + b_size and b < a + a_size
+
+
+def ram_plan(ram_mib, carveouts=WT88047_CARVEOUTS, extra_busy=()):
+    """The surnia kernel window checked against this phone's RAM size.
+
+    ram_mib is the *installed* RAM (1024 or 2048), as LK reports it in
+    /memory -- not a marketing number.  Returns a dict; "ok" is False
+    with reasons rather than a silently shrunk window.
+    """
+    ram_end = DRAM_BASE + ram_mib * 0x100000
+    win_end = XNU_PHYS_BASE + XNU_MEM_SIZE
+    busy = list(carveouts) + list(extra_busy)
+    problems, notes = [], []
+    if ram_end < PLOG_BASE + PLOG_SIZE:
+        problems.append(
+            f"RAM ends {ram_end:#x}, below plog top {PLOG_BASE + PLOG_SIZE:#x}: "
+            "the surnia window does not fit this RAM size")
+    intruders = [(b, s, what) for b, s, what in busy
+                 if _overlaps(b, s, XNU_PHYS_BASE, XNU_MEM_SIZE + XNU_PRAM_SIZE)]
+    hole = None
+    for b, s, what in intruders:
+        if (b, b + s) == SURNIA_HOLE:
+            hole = (b, b + s)
+            notes.append("surnia tzlog/wdog hole present: holeskip hook required")
+        else:
+            problems.append(
+                f"{what} {b:#x}+{s:#x} intrudes into the kernel window "
+                f"{XNU_PHYS_BASE:#x}-{win_end + XNU_PRAM_SIZE:#x}")
+    for b, s, what in busy:
+        if _overlaps(b, s, PLOG_BASE, PLOG_SIZE):
+            problems.append(f"{what} {b:#x}+{s:#x} overlaps plog")
+    if ram_end > 0xC0000000:
+        notes.append(
+            f"{(ram_end - 0xC0000000) >> 20} MiB above 0xC0000000 unused by the "
+            "32-bit kernel window (identity-section rule caps memSize < "
+            "0x20000000); candidate space for a RAM disk / GPU pool only "
+            "after LK's fastboot scratch address on this phone is known")
+    low_free = []
+    cur = DRAM_BASE
+    for b, s, _what in sorted(busy):
+        if b > cur and cur < XNU_PHYS_BASE:
+            low_free.append((cur, min(b, XNU_PHYS_BASE) - cur))
+        cur = max(cur, b + s)
+    if cur < XNU_PHYS_BASE:
+        low_free.append((cur, XNU_PHYS_BASE - cur))
+    return {"ok": not problems, "problems": problems, "notes": notes,
+            "ram": (DRAM_BASE, ram_mib * 0x100000), "phys_base": XNU_PHYS_BASE,
+            "mem_size": XNU_MEM_SIZE, "pram": (win_end, XNU_PRAM_SIZE),
+            "plog": (PLOG_BASE, PLOG_SIZE), "hole": hole,
+            "low_free": [(b, s) for b, s in low_free if s > 0]}
+
+
+# ---------------------------------------------------------------- GPT ----
+GPT_SECTOR = 512
+
+
+def parse_gpt(blob):
+    """Partitions from the first sectors of an eMMC dump (read-only).
+
+    Validates both CRCs, like the fence in patch 0142 / test_gpt_parser.c.
+    """
+    if len(blob) < 2 * GPT_SECTOR or blob[GPT_SECTOR:GPT_SECTOR + 8] != b"EFI PART":
+        raise ValueError("no GPT header at LBA 1")
+    hdr = blob[GPT_SECTOR:2 * GPT_SECTOR]
+    header_size, = struct.unpack_from("<I", hdr, 12)
+    stored_crc, = struct.unpack_from("<I", hdr, 16)
+    zeroed = hdr[:16] + b"\0\0\0\0" + hdr[20:header_size]
+    if zlib.crc32(zeroed) & 0xFFFFFFFF != stored_crc:
+        raise ValueError("GPT header CRC mismatch")
+    entry_lba, = struct.unpack_from("<Q", hdr, 72)
+    n_entries, entry_size, array_crc = struct.unpack_from("<III", hdr, 80)
+    if entry_size < 128 or n_entries == 0 or n_entries > 1024:
+        raise ValueError("implausible GPT entry geometry")
+    start = entry_lba * GPT_SECTOR
+    array = blob[start:start + n_entries * entry_size]
+    if len(array) < n_entries * entry_size:
+        raise ValueError("GPT entry array truncated: dump more sectors")
+    if zlib.crc32(array) & 0xFFFFFFFF != array_crc:
+        raise ValueError("GPT entry array CRC mismatch")
+    parts = []
+    for i in range(n_entries):
+        e = array[i * entry_size:(i + 1) * entry_size]
+        if e[:16] == b"\0" * 16:
+            continue
+        first, last = struct.unpack_from("<QQ", e, 32)
+        name = e[56:128].decode("utf-16-le", "replace").rstrip("\0")
+        parts.append({"name": name, "first_lba": first, "last_lba": last,
+                      "sectors": last - first + 1,
+                      "bytes": (last - first + 1) * GPT_SECTOR,
+                      "type_guid": _guid(e[:16])})
+    return parts
+
+
+def _guid(raw):
+    a, b, c = struct.unpack_from("<IHH", raw, 0)
+    return "%08x-%04x-%04x-%02x%02x-%s" % (a, b, c, raw[8], raw[9], raw[10:16].hex())
+
+
+APPLE_HFS_GUID = "48465300-0000-11aa-aa11-00306543ecac"
+
+
+def root_partition_report(parts, root_bytes=None):
+    """userdata/system facts + whether an iOS 6 root image fits userdata.
+
+    An Android-type-GUID userdata will not be found by IOFindBSDRoot
+    (which waits for Content "Apple_HFS", as the surnia SD card's MBR
+    type 0xAF provides); that is reported, not papered over.
+    """
+    by_name = {p["name"]: p for p in parts}
+    out = {"partitions": parts, "problems": [], "notes": []}
+    ud = by_name.get("userdata")
+    if ud is None:
+        out["problems"].append("no GPT partition named userdata")
+    else:
+        out["userdata"] = ud
+        if root_bytes is not None and root_bytes > ud["bytes"]:
+            out["problems"].append(
+                f"root image {root_bytes} B exceeds userdata {ud['bytes']} B")
+        if ud["type_guid"] != APPLE_HFS_GUID:
+            out["notes"].append(
+                "userdata type GUID is not Apple_HFS: IOFindBSDRoot will not "
+                "auto-root from it; phase 1 roots from microSD (msmsd=2, MBR "
+                "type 0xAF) exactly as surnia does, userdata root needs an "
+                "explicit rd=/kernel change first")
+    sys_part = by_name.get("system")
+    if sys_part is not None:
+        out["system"] = sys_part
+        out["notes"].append(
+            "system holds the iOS 16 console-log ring in its first 32769 "
+            "sectors; do not erase or reuse it for iOS 6")
+    return out
+
+
+def check_mbr_sd_root(blob):
+    """Surnia SD-root shape: one MBR partition, type 0xAF, at LBA 2048."""
+    if len(blob) < GPT_SECTOR or blob[510:512] != b"\x55\xaa":
+        raise ValueError("no MBR signature")
+    entries = []
+    for i in range(4):
+        e = blob[446 + 16 * i:446 + 16 * (i + 1)]
+        ptype = e[4]
+        start, sectors = struct.unpack_from("<II", e, 8)
+        if ptype and sectors:
+            entries.append({"type": ptype, "start_lba": start, "sectors": sectors})
+    ok = (len(entries) == 1 and entries[0]["type"] == 0xAF
+          and entries[0]["start_lba"] == 2048)
+    return {"ok": ok, "entries": entries}
+
+
+# ---------------------------------------------------------------- CLI ----
+def _fmt_range(base, size):
+    return f"{base:#010x}+{size:#x} ({size >> 20} MiB)"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("dtb"); p.add_argument("file")
+    p = sub.add_parser("qcdt-info"); p.add_argument("file")
+    p = sub.add_parser("qcdt-build"); p.add_argument("dtbs", nargs="+")
+    p.add_argument("-o", "--out", required=True)
+    p = sub.add_parser("qcdt-select"); p.add_argument("file")
+    p.add_argument("--platform", type=lambda v: int(v, 0), required=True)
+    p.add_argument("--variant", type=lambda v: int(v, 0), required=True)
+    p.add_argument("--subtype", type=lambda v: int(v, 0))
+    p.add_argument("--soc-rev", type=lambda v: int(v, 0))
+    p = sub.add_parser("ram-plan")
+    p.add_argument("--ram-mib", type=int, required=True, choices=(1024, 2048))
+    p = sub.add_parser("gpt-info"); p.add_argument("file")
+    p.add_argument("--root-size", type=int)
+    args = ap.parse_args(argv)
+
+    try:
+        if args.cmd == "dtb":
+            info = parse_fdt(open(args.file, "rb").read())
+            print(f"model      {info['model']}")
+            print(f"compatible {' | '.join(info['compatible'])}")
+            print(f"msm-id     {info['msm_id']}")
+            print(f"board-id   {[(hex(v), s) for v, s in info['board_id']]}")
+            print(f"ram        {info['ram'] or 'unset in stock DTB (LK fills from SMEM)'}")
+            for b, s, what in sorted(info["carveouts"]):
+                print(f"carveout   {_fmt_range(b, s)} {what}")
+            for s, what in info["dynamic"]:
+                print(f"dynamic    {s:#x} ({s >> 20} MiB) {what} (Linux-placed, not busy)")
+        elif args.cmd == "qcdt-info":
+            blob = open(args.file, "rb").read()
+            version, entries = parse_qcdt(blob)
+            print(f"QCDT v{version}: {len(entries)} entries, {len(blob)} bytes")
+            for e in entries:
+                info = parse_fdt(qcdt_dtb(blob, e))
+                print(f"  platform {e['platform_id']} variant {e['variant_id']:#x} "
+                      f"subtype {e['subtype']} soc_rev {e['soc_rev']} "
+                      f"@{e['offset']:#x}+{e['size']:#x} {info['model']}")
+        elif args.cmd == "qcdt-build":
+            dtbs = [open(f, "rb").read() for f in args.dtbs]
+            out = build_qcdt(dtbs)
+            open(args.out, "wb").write(out)
+            print(f"wrote {args.out}: {len(out)} bytes, "
+                  f"{len(parse_qcdt(out)[1])} entries from {len(dtbs)} DTB(s)")
+        elif args.cmd == "qcdt-select":
+            blob = open(args.file, "rb").read()
+            hits = select_qcdt(blob, args.platform, args.variant,
+                               args.subtype, args.soc_rev)
+            for e in hits:
+                print(f"match @{e['offset']:#x}+{e['size']:#x} "
+                      f"subtype {e['subtype']} soc_rev {e['soc_rev']}")
+            if not hits:
+                print("no exact match: LK would fall back or fail; "
+                      "read the phone's real board-id before booting")
+                return 1
+        elif args.cmd == "ram-plan":
+            plan = ram_plan(args.ram_mib)
+            print(f"RAM        {_fmt_range(*plan['ram'])}")
+            print(f"physBase   {plan['phys_base']:#010x}  memSize {plan['mem_size']:#x} "
+                  f"({plan['mem_size'] >> 20} MiB)")
+            print(f"pram       {_fmt_range(*plan['pram'])}")
+            print(f"plog       {_fmt_range(*plan['plog'])}")
+            for b, s in plan["low_free"]:
+                print(f"low free   {_fmt_range(b, s)} "
+                      "(carve-outs only; shim/DTB/payload still to subtract)")
+            for note in plan["notes"]:
+                print(f"note: {note}")
+            for problem in plan["problems"]:
+                print(f"PROBLEM: {problem}")
+            return 0 if plan["ok"] else 1
+        elif args.cmd == "gpt-info":
+            parts = parse_gpt(open(args.file, "rb").read())
+            report = root_partition_report(parts, args.root_size)
+            for part in parts:
+                print(f"{part['name']:<16} LBA {part['first_lba']}..{part['last_lba']} "
+                      f"{part['bytes'] >> 20} MiB  {part['type_guid']}")
+            for note in report["notes"]:
+                print(f"note: {note}")
+            for problem in report["problems"]:
+                print(f"PROBLEM: {problem}")
+            return 0 if not report["problems"] else 1
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
