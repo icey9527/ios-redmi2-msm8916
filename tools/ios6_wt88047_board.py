@@ -36,6 +36,7 @@ See docs/ios6-wt88047-ram-emmc-qcdt.md for the parameter table and the
 on-device reconnaissance checklist.
 """
 import argparse
+import os
 import struct
 import sys
 import zlib
@@ -119,11 +120,17 @@ def parse_fdt(blob):
      _bootcpu, size_strings, size_struct) = struct.unpack_from(">10I", blob, 0)
     if total > len(blob) or total < 40:
         raise FdtError("FDT totalsize out of bounds")
+    if _compat > 17:
+        raise FdtError(f"FDT last_comp_version {_compat} newer than supported 17")
     for what, off, size in (("struct", off_struct, size_struct),
                             ("strings", off_strings, size_strings)):
-        if off > total or size > total - off:
+        if off < 40 or off > total or size > total - off:
             raise FdtError(f"FDT {what} block out of bounds")
-    if off_rsv > total or off_rsv % 8:
+    if off_struct % 4:
+        raise FdtError("FDT struct block not 4-byte aligned")
+    if _overlaps(off_struct, size_struct, off_strings, size_strings):
+        raise FdtError("FDT struct and strings blocks overlap")
+    if off_rsv < 40 or off_rsv > total or off_rsv % 8:
         raise FdtError("FDT memreserve offset out of bounds")
     strings = blob[off_strings:off_strings + size_strings]
 
@@ -138,7 +145,8 @@ def parse_fdt(blob):
     info = {"model": "", "compatible": [], "msm_id": [], "board_id": [],
             "ram": [], "carveouts": [], "dynamic": [], "initrd": None,
             "bootargs": "", "totalsize": total}
-    path, props = [], []
+    path, props, children = [], [], []
+    roots = 0
     struct_end = off_struct + size_struct
     pos = off_struct
     ended = False
@@ -151,8 +159,21 @@ def parse_fdt(blob):
             end = blob.find(b"\0", pos, struct_end)
             if end < 0:
                 raise FdtError("BEGIN_NODE name not NUL-terminated in struct block")
-            path.append(blob[pos:end].decode("utf-8", "replace"))
+            try:
+                name = blob[pos:end].decode("utf-8")
+            except UnicodeDecodeError:
+                raise FdtError("BEGIN_NODE name is not valid UTF-8")
+            if not path:
+                roots += 1
+                if roots > 1 or name != "":
+                    raise FdtError("FDT must have exactly one root node, named ''")
+            else:
+                if name in children[-1]:
+                    raise FdtError(f"duplicate sibling node {name!r}")
+                children[-1].add(name)
+            path.append(name)
             props.append({})
+            children.append(set())
             pos = (end + 4) & ~3
             if pos > struct_end:
                 raise FdtError("BEGIN_NODE overruns struct block")
@@ -160,9 +181,11 @@ def parse_fdt(blob):
             if not props:
                 raise FdtError("END_NODE without BEGIN_NODE")
             node_props = props.pop()
+            children.pop()
             name = path.pop()
             parent = "/" + "/".join(p for p in path if p)
-            _fdt_node(info, parent, name, node_props)
+            _fdt_node(info, parent, name, node_props,
+                      props[-1] if props else {})
         elif tok == 3:  # PROP
             if not props:
                 raise FdtError("PROP outside any node")
@@ -172,7 +195,10 @@ def parse_fdt(blob):
             pos += 8
             if ln > struct_end - pos:
                 raise FdtError("PROP value overruns struct block")
-            props[-1][string(name_off)] = blob[pos:pos + ln]
+            prop_name = string(name_off)
+            if prop_name in props[-1]:
+                raise FdtError(f"duplicate property {prop_name!r} in one node")
+            props[-1][prop_name] = blob[pos:pos + ln]
             pos = (pos + ln + 3) & ~3
             if pos > struct_end:
                 raise FdtError("PROP padding overruns struct block")
@@ -185,16 +211,28 @@ def parse_fdt(blob):
             raise FdtError(f"bad FDT token {tok} at {pos - 4:#x}")
     if not ended:
         raise FdtError("struct block ends without FDT_END")
-    if props:
+    if props or roots != 1:
         raise FdtError("unclosed FDT node at FDT_END")
-    # memreserve map
+    while pos < struct_end:  # only NOPs may follow FDT_END
+        if pos + 4 > struct_end or struct.unpack_from(">I", blob, pos)[0] != 4:
+            raise FdtError("tokens after FDT_END")
+        pos += 4
+    # memreserve map: must end with a complete (0, 0) pair inside the
+    # blob and before the struct/strings blocks it precedes.
     pos = off_rsv
-    while pos + 16 <= total:
+    while True:
+        if pos + 16 > total:
+            raise FdtError("memreserve map has no terminator inside the blob")
         addr, size = struct.unpack_from(">QQ", blob, pos)
         pos += 16
         if addr == 0 and size == 0:
             break
+        if size == 0 or addr + size > (1 << 64):
+            raise FdtError("memreserve entry has an invalid extent")
         info["carveouts"].append((addr, size, "memreserve"))
+    if _overlaps(off_rsv, pos - off_rsv, off_struct, size_struct) or \
+            _overlaps(off_rsv, pos - off_rsv, off_strings, size_strings):
+        raise FdtError("memreserve map overlaps struct/strings block")
     return info
 
 
@@ -231,35 +269,92 @@ def _regs(raw, ac=2, sc=2):
     return out
 
 
-def _fdt_node(info, parent, name, props):
+def _text(raw):
+    try:
+        return raw.rstrip(b"\0").decode("utf-8")
+    except UnicodeDecodeError:
+        raise FdtError("string property is not valid UTF-8")
+
+
+def _cell_widths(parent_props):
+    """#address-cells/#size-cells of the parent, spec defaults 2/1."""
+    def one(name, default):
+        raw = parent_props.get(name)
+        if raw is None:
+            return default
+        vals = _cells(raw)
+        if len(vals) != 1 or vals[0] > 2:
+            raise FdtError(f"{name} must be one cell in 0..2")
+        return vals[0]
+    ac, sc = one("#address-cells", 2), one("#size-cells", 1)
+    if ac == 0:
+        raise FdtError("#address-cells must not be 0 here")
+    return ac, sc
+
+
+def _unavailable(props):
+    status = _text(props.get("status", b""))
+    return status == "disabled" or status == "fail" or status.startswith("fail-")
+
+
+def _stem(name):
+    return name.split("@", 1)[0]
+
+
+def _fdt_node(info, parent, name, props, parent_props):
     if parent == "/" and name == "":
-        info["model"] = props.get("model", b"").rstrip(b"\0").decode("utf-8", "replace")
-        info["compatible"] = [s for s in props.get("compatible", b"")
-                              .decode("utf-8", "replace").split("\0") if s]
+        info["model"] = _text(props.get("model", b""))
+        info["compatible"] = [s for s in _text(props.get("compatible", b""))
+                              .split("\0") if s]
         info["msm_id"] = _pairs(props.get("qcom,msm-id", b""))
         info["board_id"] = _pairs(props.get("qcom,board-id", b""))
-    elif parent == "/" and name.startswith("memory"):
-        # LK rewrites this from the SMEM RAM partition table; the stock
-        # DTB carries <0 0 0 0>, so an empty list means "ask the phone".
-        info["ram"] = [(b, s) for b, s in _regs(props.get("reg", b"")) if b]
-    elif parent in ("/memory", "/reserved-memory"):
-        if props.get("status", b"").rstrip(b"\0") in (b"disabled", b"fail"):
+    elif parent == "/" and _stem(name) == "memory":
+        if _unavailable(props):
             return
-        label = props.get("label", b"").rstrip(b"\0").decode("utf-8", "replace") or name
-        for base, size in _regs(props.get("reg", b"")):
+        # LK rewrites this from the SMEM RAM partition table; the stock
+        # DTB carries <0 0 0 0>, so no banks means "ask the phone".
+        # Accumulate: several memory nodes are several banks, and a
+        # nonempty bank at base 0 is reported, not discarded.
+        ac, sc = _cell_widths(parent_props)
+        info["ram"].extend(_regs(props.get("reg", b""), ac, sc))
+    elif _stem(parent.rsplit("/", 1)[-1]) in ("memory", "reserved-memory") \
+            and parent.count("/") == 1:
+        if _unavailable(props) or _unavailable(parent_props):
+            return
+        label = _text(props.get("label", b"")) or name
+        ac, sc = _cell_widths(parent_props)
+        regs = _regs(props.get("reg", b""), ac, sc)
+        if not regs and "size" in props:
+            # size-only dynamic reservation: report it, never drop it.
+            vals = _cells(props["size"])
+            size = 0
+            for v in vals:
+                size = (size << 32) | v
+            if size:
+                info["dynamic"].append((size, label))
+            return
+        for base, size in regs:
             if base == 0:
                 info["dynamic"].append((size, label))
             else:
                 info["carveouts"].append((base, size, label))
     elif parent == "/" and name == "chosen":
-        info["bootargs"] = props.get("bootargs", b"").rstrip(b"\0").decode("utf-8", "replace")
+        info["bootargs"] = _text(props.get("bootargs", b""))
         start = _cells(props.get("linux,initrd-start", b""))
         end = _cells(props.get("linux,initrd-end", b""))
-        if start and end:
-            s = (start[0] << 32 | start[1]) if len(start) > 1 else start[0]
-            e = (end[0] << 32 | end[1]) if len(end) > 1 else end[0]
-            if e > s:
-                info["initrd"] = (s, e)
+        if bool(start) != bool(end):
+            raise FdtError("chosen has only one of initrd-start/initrd-end")
+        if start:
+            if len(start) != len(end) or len(start) not in (1, 2):
+                raise FdtError("initrd start/end must both be 1 or 2 cells")
+            s = e = 0
+            for v in start:
+                s = (s << 32) | v
+            for v in end:
+                e = (e << 32) | v
+            if e <= s:
+                raise FdtError("initrd end is not above initrd start")
+            info["initrd"] = (s, e)
 
 
 # --------------------------------------------------------------- QCDT ----
@@ -267,16 +362,25 @@ QCDT_WORDS = {1: 5, 2: 6, 3: 10}
 
 
 def parse_qcdt(blob):
-    """Entries of a Qualcomm dt.img (QCDT v1-v3), surnia_bootimg.py layout."""
-    if blob[:4] != b"QCDT":
+    """Entries of a Qualcomm dt.img (QCDT v1-v3), surnia_bootimg.py layout.
+
+    Every entry must point at a complete FDT inside the blob, beyond the
+    index, with no partial overlaps and no duplicate full key: a match
+    that contains no DTB, or two DTBs for one key, is an error here, not
+    a coin flip for LK.
+    """
+    if len(blob) < 12 or blob[:4] != b"QCDT":
         raise ValueError("not a QCDT table")
     version, count = struct.unpack_from("<II", blob, 4)
     words = QCDT_WORDS.get(version)
     if words is None:
         raise ValueError(f"unknown QCDT version {version}")
-    if 12 + 4 * words * count > len(blob):
+    if count == 0:
+        raise ValueError("QCDT table has no entries")
+    index_end = 12 + 4 * words * count
+    if index_end > len(blob):
         raise ValueError("QCDT entry table out of bounds")
-    out = []
+    out, keys, spans = [], {}, []
     for i in range(count):
         w = struct.unpack_from("<%dI" % words, blob, 12 + 4 * words * i)
         ent = {"platform_id": w[0], "variant_id": w[1],
@@ -285,8 +389,28 @@ def parse_qcdt(blob):
             ent["subtype"], ent["soc_rev"] = w[2], w[3]
         else:
             ent["subtype"], ent["soc_rev"] = 0, w[2]
-        if ent["offset"] + ent["size"] > len(blob):
+        ent["pmic"] = tuple(w[4:8]) if version == 3 else ()
+        if ent["size"] == 0 or ent["offset"] < index_end or \
+                ent["offset"] + ent["size"] > len(blob):
             raise ValueError(f"QCDT entry {i} DTB out of bounds")
+        dtb = blob[ent["offset"]:ent["offset"] + ent["size"]]
+        if len(dtb) < 8 or struct.unpack_from(">I", dtb, 0)[0] != FDT_MAGIC:
+            raise ValueError(f"QCDT entry {i} does not point at an FDT blob")
+        totalsize, = struct.unpack_from(">I", dtb, 4)
+        if totalsize < 40 or totalsize > ent["size"]:
+            raise ValueError(f"QCDT entry {i} FDT totalsize {totalsize} "
+                             f"outside its {ent['size']}-byte span")
+        key = (ent["platform_id"], ent["variant_id"], ent["subtype"],
+               ent["soc_rev"], ent["pmic"])
+        if key in keys:
+            raise ValueError(f"duplicate QCDT key {key} for entries "
+                             f"{keys[key]} and {i}")
+        keys[key] = i
+        for off, size in spans:
+            if (off, size) != (ent["offset"], ent["size"]) and \
+                    _overlaps(off, size, ent["offset"], ent["size"]):
+                raise ValueError(f"QCDT entry {i} partially overlaps another DTB")
+        spans.append((ent["offset"], ent["size"]))
         out.append(ent)
     return version, out
 
@@ -295,7 +419,23 @@ def qcdt_dtb(blob, ent):
     dtb = blob[ent["offset"]:ent["offset"] + ent["size"]]
     if len(dtb) < 8 or struct.unpack_from(">I", dtb, 0)[0] != FDT_MAGIC:
         raise ValueError("QCDT entry does not point at an FDT blob")
-    return dtb
+    totalsize, = struct.unpack_from(">I", dtb, 4)
+    if totalsize < 40 or totalsize > len(dtb):
+        raise ValueError("QCDT entry FDT totalsize outside its span")
+    return dtb[:totalsize]
+
+
+def _dtb_logical(dtb, idx):
+    """DTB trimmed to totalsize; only zero padding may follow it."""
+    if len(dtb) < 8 or struct.unpack_from(">I", dtb, 0)[0] != FDT_MAGIC:
+        raise ValueError(f"DTB {idx} is not an FDT blob")
+    totalsize, = struct.unpack_from(">I", dtb, 4)
+    if totalsize < 40 or totalsize > len(dtb):
+        raise ValueError(f"DTB {idx} totalsize {totalsize} outside "
+                         f"its {len(dtb)} bytes")
+    if any(dtb[totalsize:]):
+        raise ValueError(f"DTB {idx} has nonzero trailer past totalsize")
+    return dtb[:totalsize]
 
 
 def build_qcdt(dtbs, page=PAGE_SIZE):
@@ -304,8 +444,14 @@ def build_qcdt(dtbs, page=PAGE_SIZE):
     Prefer carrying the stock QCDT over verbatim; this is for rebuilding
     after a DTB edit (e.g. the lk2nd spin-table node) when the original
     table is unavailable.  Duplicate keys pointing at different DTBs are
-    an error, not a coin flip for LK.
+    an error, not a coin flip for LK.  Entry size is the DTB totalsize,
+    not whatever padding the input file happened to carry.
     """
+    dtbs = [_dtb_logical(d, i) for i, d in enumerate(dtbs)]
+    if not dtbs:
+        raise ValueError("no DTBs to build a QCDT from")
+    if page not in (512, 1024, 2048, 4096):
+        raise ValueError(f"unsupported QCDT page size {page}")
     entries, seen = [], {}
     for idx, dtb in enumerate(dtbs):
         info = parse_fdt(dtb)
@@ -341,14 +487,24 @@ def select_qcdt(blob, platform_id, variant_id, subtype=None, soc_rev=None):
 
     LK reads platform/variant/subtype from SMEM board info; until those
     are read on the actual phone this only narrows the table, it does
-    not guess.  Returns entries matching every key given.
+    not guess.  Returns entries matching every key given, after checking
+    each candidate's DTB really carries the IDs its row claims.
     """
-    _version, entries = parse_qcdt(blob)
-    return [e for e in entries
+    version, entries = parse_qcdt(blob)
+    hits = [e for e in entries
             if e["platform_id"] == platform_id
             and e["variant_id"] == variant_id
             and (subtype is None or e["subtype"] == subtype)
             and (soc_rev is None or e["soc_rev"] == soc_rev)]
+    for e in hits:
+        info = parse_fdt(qcdt_dtb(blob, e))
+        if (e["platform_id"], e["soc_rev"]) not in info["msm_id"]:
+            raise ValueError("QCDT row platform/soc_rev not in its DTB msm-id")
+        if version >= 2 and (e["variant_id"], e["subtype"]) not in info["board_id"]:
+            raise ValueError("QCDT row variant/subtype not in its DTB board-id")
+        if version == 1 and e["variant_id"] not in [v for v, _ in info["board_id"]]:
+            raise ValueError("QCDT row variant not in its DTB board-id")
+    return hits
 
 
 # ------------------------------------------------------------ RAM plan ----
@@ -356,16 +512,29 @@ def _overlaps(a, a_size, b, b_size):
     return a < b + b_size and b < a + a_size
 
 
-def ram_plan(ram_mib, carveouts=WT88047_CARVEOUTS, extra_busy=()):
+def ram_plan(ram_mib, carveouts=WT88047_CARVEOUTS, extra_busy=(),
+             hole_hook=False):
     """The surnia kernel window checked against this phone's RAM size.
 
     ram_mib is the *installed* RAM (1024 or 2048), as LK reports it in
     /memory -- not a marketing number.  Returns a dict; "ok" is False
-    with reasons rather than a silently shrunk window.
+    with reasons rather than a silently shrunk window.  This checks the
+    arithmetic of a profile: with the default carveouts it is NOT a
+    measurement of the phone in hand (banks, memreserve and live ranges
+    must be passed in via carveouts/extra_busy for a board verdict).
+    hole_hook asserts the holeskip hook is actually active; without it
+    the surnia hole is an unresolved intruder, not a permission.
     """
+    if ram_mib not in (1024, 2048):
+        raise ValueError(f"unsupported RAM size {ram_mib} MiB (1024 or 2048)")
     ram_end = DRAM_BASE + ram_mib * 0x100000
     win_end = XNU_PHYS_BASE + XNU_MEM_SIZE
-    busy = list(carveouts) + list(extra_busy)
+    busy = []
+    for b, sz, what in list(carveouts) + list(extra_busy):
+        if sz < 0:
+            raise ValueError(f"{what} has negative size {sz:#x}")
+        if sz:
+            busy.append((b, sz, what))
     problems, notes = [], []
     if ram_end < PLOG_BASE + PLOG_SIZE:
         problems.append(
@@ -375,9 +544,16 @@ def ram_plan(ram_mib, carveouts=WT88047_CARVEOUTS, extra_busy=()):
                  if _overlaps(b, s, XNU_PHYS_BASE, XNU_MEM_SIZE + XNU_PRAM_SIZE)]
     hole = None
     for b, s, what in intruders:
-        if (b, b + s) == SURNIA_HOLE:
+        if (b, b + s) == SURNIA_HOLE and \
+                any(t in what for t in ("tzlog", "wdog", "memreserve")):
             hole = (b, b + s)
-            notes.append("surnia tzlog/wdog hole present: holeskip hook required")
+            if hole_hook:
+                notes.append("surnia tzlog/wdog hole present, holeskip hook "
+                             "asserted active")
+            else:
+                problems.append(
+                    "surnia tzlog/wdog hole present but holeskip hook not "
+                    "verified active: unresolved intruder")
         else:
             problems.append(
                 f"{what} {b:#x}+{s:#x} intrudes into the kernel window "
@@ -391,14 +567,15 @@ def ram_plan(ram_mib, carveouts=WT88047_CARVEOUTS, extra_busy=()):
             "32-bit kernel window (identity-section rule caps memSize < "
             "0x20000000); not a confirmed GPU/RAM-disk pool: LK fastboot "
             "scratch, dynamic CMA placement and shim payload are unmeasured")
+    low_top = min(XNU_PHYS_BASE, ram_end)
     low_free = []
     cur = DRAM_BASE
     for b, s, _what in sorted(busy):
-        if b > cur and cur < XNU_PHYS_BASE:
-            low_free.append((cur, min(b, XNU_PHYS_BASE) - cur))
+        if b > cur and cur < low_top:
+            low_free.append((cur, min(b, low_top) - cur))
         cur = max(cur, b + s)
-    if cur < XNU_PHYS_BASE:
-        low_free.append((cur, XNU_PHYS_BASE - cur))
+    if cur < low_top:
+        low_free.append((cur, low_top - cur))
     return {"ok": not problems, "problems": problems, "notes": notes,
             "ram": (DRAM_BASE, ram_mib * 0x100000), "phys_base": XNU_PHYS_BASE,
             "mem_size": XNU_MEM_SIZE, "pram": (win_end, XNU_PRAM_SIZE),
@@ -413,20 +590,45 @@ GPT_SECTOR = 512
 def parse_gpt(blob):
     """Partitions from the first sectors of an eMMC dump (read-only).
 
-    Validates both CRCs, like the fence in patch 0142 / test_gpt_parser.c.
+    Validates both CRCs, like the fence in patch 0142 / test_gpt_parser.c,
+    plus the geometry those CRCs cover: header size before the CRC is
+    computed, 128-byte entries (the only stride that driver accepts),
+    the array clear of the usable area, and every live partition wholly
+    inside [first_usable, last_usable] -- a CRC-correct table whose
+    userdata covers the GPT itself, or runs past the disk, is rejected.
+    A prefix dump cannot verify the backup GPT or the physical sector
+    count; alternate_lba is checked for room, not against the device.
     """
     if len(blob) < 2 * GPT_SECTOR or blob[GPT_SECTOR:GPT_SECTOR + 8] != b"EFI PART":
         raise ValueError("no GPT header at LBA 1")
     hdr = blob[GPT_SECTOR:2 * GPT_SECTOR]
-    header_size, = struct.unpack_from("<I", hdr, 12)
-    stored_crc, = struct.unpack_from("<I", hdr, 16)
+    revision, header_size, stored_crc = struct.unpack_from("<III", hdr, 8)
+    if revision >> 16 != 1:
+        raise ValueError(f"unsupported GPT revision {revision:#x}")
+    if not 92 <= header_size <= GPT_SECTOR:
+        raise ValueError(f"GPT header size {header_size} outside 92..512")
     zeroed = hdr[:16] + b"\0\0\0\0" + hdr[20:header_size]
     if zlib.crc32(zeroed) & 0xFFFFFFFF != stored_crc:
         raise ValueError("GPT header CRC mismatch")
+    current_lba, alternate_lba, first_usable, last_usable = \
+        struct.unpack_from("<QQQQ", hdr, 24)
     entry_lba, = struct.unpack_from("<Q", hdr, 72)
     n_entries, entry_size, array_crc = struct.unpack_from("<III", hdr, 80)
-    if entry_size < 128 or n_entries == 0 or n_entries > 1024:
-        raise ValueError("implausible GPT entry geometry")
+    if current_lba != 1:
+        raise ValueError(f"primary GPT header claims LBA {current_lba}, not 1")
+    if entry_size != 128:
+        raise ValueError(f"GPT entry size {entry_size} != 128 "
+                         "(the wt86047 driver accepts only 128)")
+    if n_entries == 0 or n_entries > 1024:
+        raise ValueError("implausible GPT entry count")
+    array_sectors = (n_entries * entry_size + GPT_SECTOR - 1) // GPT_SECTOR
+    if entry_lba < 2 or entry_lba + array_sectors > first_usable:
+        raise ValueError("GPT entry array overlaps header or usable area")
+    if last_usable < first_usable:
+        raise ValueError("GPT usable bounds inverted")
+    if alternate_lba < last_usable + 1 + array_sectors:
+        raise ValueError("no room for backup GPT array/header after "
+                         "last usable LBA")
     start = entry_lba * GPT_SECTOR
     array = blob[start:start + n_entries * entry_size]
     if len(array) < n_entries * entry_size:
@@ -436,12 +638,36 @@ def parse_gpt(blob):
     parts = []
     for i in range(n_entries):
         e = array[i * entry_size:(i + 1) * entry_size]
+        units = struct.unpack_from("<36H", e, 56)
+        # Name as the wt86047 driver sees it: ASCII up to the first zero
+        # or non-ASCII unit.  Anything past a terminator, or a non-ASCII
+        # tail on a target name, makes host and driver disagree.
+        name_chars = []
+        for u in units:
+            if u == 0 or u > 0x7F:
+                break
+            name_chars.append(chr(u))
+        name = "".join(name_chars)
+        tail = units[len(name_chars):]
         if e[:16] == b"\0" * 16:
+            if any(units):
+                parts.append({"name": name, "unused": True,
+                              "first_lba": 0, "last_lba": 0,
+                              "sectors": 0, "bytes": 0,
+                              "type_guid": _guid(e[:16])})
             continue
+        if tail and tail[0] == 0 and any(tail[1:]):
+            raise ValueError(f"GPT entry {i} name has data past its terminator")
+        if tail and tail[0] > 0x7F and name in ("userdata", "system"):
+            raise ValueError(f"GPT entry {i} name {name!r} has a non-ASCII "
+                             "tail the driver would truncate into an alias")
         first, last = struct.unpack_from("<QQ", e, 32)
         if last < first:
             raise ValueError(f"GPT partition entry {i} has last_lba < first_lba")
-        name = e[56:128].decode("utf-16-le", "replace").rstrip("\0")
+        if first < first_usable or last > last_usable:
+            raise ValueError(
+                f"GPT partition {name!r} LBA {first}..{last} outside usable "
+                f"{first_usable}..{last_usable}")
         parts.append({"name": name, "first_lba": first, "last_lba": last,
                       "sectors": last - first + 1,
                       "bytes": (last - first + 1) * GPT_SECTOR,
@@ -464,16 +690,26 @@ def root_partition_report(parts, root_bytes=None):
     (which waits for Content "Apple_HFS", as the surnia SD card's MBR
     type 0xAF provides); that is reported, not papered over.
     """
+    if root_bytes is not None and (not isinstance(root_bytes, int)
+                                   or root_bytes <= 0):
+        raise ValueError("root image size must be a positive byte count")
     out = {"partitions": parts, "problems": [], "notes": []}
     by_name = {}
     for part in parts:
+        if part.get("unused"):
+            if part["name"] in ("userdata", "system"):
+                out["problems"].append(
+                    f"stale {part['name']!r} name in an unused GPT slot: "
+                    "the driver does not skip zero-type slots")
+            continue
         if part["name"] in by_name:
             out["problems"].append(
                 f"duplicate GPT partition name {part['name']!r}: refusing "
                 "to guess which entry is meant")
         else:
             by_name[part["name"]] = part
-    ordered = sorted(parts, key=lambda p: p["first_lba"])
+    ordered = sorted((p for p in parts if not p.get("unused")),
+                     key=lambda p: p["first_lba"])
     for prev, cur in zip(ordered, ordered[1:]):
         if cur["first_lba"] <= prev["last_lba"]:
             out["problems"].append(
@@ -501,24 +737,38 @@ def root_partition_report(parts, root_bytes=None):
         out["system"] = sys_part
         out["notes"].append(
             "system reportedly holds the iOS 16 console-log ring at its "
-            "start; the sector count (32769 = 16MiB+512B, possibly "
-            "32768+1 header sector) is UNVERIFIED -- confirm against the "
-            "iOS 16 fence/log-ring definition or a device dump before "
-            "erasing or reusing any of system for iOS 6")
+            "start; patch 0253 defines it as 32769 sectors (1 header + "
+            "32768 ring = 16MiB+512B) for that source revision, but which "
+            "version is installed on the phone is UNVERIFIED -- confirm "
+            "from a device dump before erasing or reusing any of system")
     return out
 
 
 def check_mbr_sd_root(blob):
-    """Surnia SD-root shape: one MBR partition, type 0xAF, at LBA 2048."""
+    """Surnia SD-root shape: one MBR partition, type 0xAF, at LBA 2048.
+
+    All four slots are validated: an unused slot must be empty, boot
+    indicators must be legal, and the root extent must fit the 32-bit
+    LBA space.  A 512-byte header alone proves neither card capacity
+    nor filesystem content; compare those separately.
+    """
     if len(blob) < GPT_SECTOR or blob[510:512] != b"\x55\xaa":
         raise ValueError("no MBR signature")
     entries = []
     for i in range(4):
         e = blob[446 + 16 * i:446 + 16 * (i + 1)]
-        ptype = e[4]
+        boot, ptype = e[0], e[4]
         start, sectors = struct.unpack_from("<II", e, 8)
-        if ptype and sectors:
-            entries.append({"type": ptype, "start_lba": start, "sectors": sectors})
+        if boot not in (0, 0x80):
+            raise ValueError(f"MBR slot {i} boot indicator {boot:#x} illegal")
+        if not ptype and not sectors and not start:
+            continue
+        if not ptype or not sectors or not start:
+            raise ValueError(f"MBR slot {i} half-populated "
+                             f"(type {ptype:#x} start {start} sectors {sectors})")
+        if start + sectors - 1 > 0xFFFFFFFF:
+            raise ValueError(f"MBR slot {i} extends past the 32-bit LBA space")
+        entries.append({"type": ptype, "start_lba": start, "sectors": sectors})
     ok = (len(entries) == 1 and entries[0]["type"] == 0xAF
           and entries[0]["start_lba"] == 2048)
     return {"ok": ok, "entries": entries}
@@ -554,7 +804,9 @@ def main(argv=None):
             print(f"compatible {' | '.join(info['compatible'])}")
             print(f"msm-id     {info['msm_id']}")
             print(f"board-id   {[(hex(v), s) for v, s in info['board_id']]}")
-            print(f"ram        {info['ram'] or 'unset in stock DTB (LK fills from SMEM)'}")
+            print(f"ram        {info['ram'] or 'no RAM banks in this DTB (unmeasured)'}")
+            print(f"bootargs   {info['bootargs']}")
+            print(f"initrd     {info['initrd']}")
             for b, s, what in sorted(info["carveouts"]):
                 print(f"carveout   {_fmt_range(b, s)} {what}")
             for s, what in info["dynamic"]:
@@ -562,16 +814,32 @@ def main(argv=None):
         elif args.cmd == "qcdt-info":
             blob = open(args.file, "rb").read()
             version, entries = parse_qcdt(blob)
-            print(f"QCDT v{version}: {len(entries)} entries, {len(blob)} bytes")
-            for e in entries:
+            lines = []
+            for e in entries:  # validate every tree before printing any
                 info = parse_fdt(qcdt_dtb(blob, e))
-                print(f"  platform {e['platform_id']} variant {e['variant_id']:#x} "
-                      f"subtype {e['subtype']} soc_rev {e['soc_rev']} "
-                      f"@{e['offset']:#x}+{e['size']:#x} {info['model']}")
+                pmic = f" pmic {e['pmic']}" if e["pmic"] else ""
+                lines.append(
+                    f"  platform {e['platform_id']} variant {e['variant_id']:#x} "
+                    f"subtype {e['subtype']} soc_rev {e['soc_rev']}{pmic} "
+                    f"@{e['offset']:#x}+{e['size']:#x} {info['model']}")
+            print(f"QCDT v{version}: {len(entries)} entries, {len(blob)} bytes")
+            print("\n".join(lines))
         elif args.cmd == "qcdt-build":
-            dtbs = [open(f, "rb").read() for f in args.dtbs]
+            if os.path.realpath(args.out) in \
+                    [os.path.realpath(f) for f in args.dtbs]:
+                print("error: output would overwrite an input DTB",
+                      file=sys.stderr)
+                return 2
+            dtbs = []
+            for f in args.dtbs:
+                with open(f, "rb") as fh:
+                    dtbs.append(fh.read())
             out = build_qcdt(dtbs)
-            open(args.out, "wb").write(out)
+            parse_qcdt(out)  # re-validate before touching the destination
+            tmp = args.out + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(out)
+            os.replace(tmp, args.out)
             print(f"wrote {args.out}: {len(out)} bytes, "
                   f"{len(parse_qcdt(out)[1])} entries from {len(dtbs)} DTB(s)")
         elif args.cmd == "qcdt-select":
@@ -587,6 +855,8 @@ def main(argv=None):
                 return 1
         elif args.cmd == "ram-plan":
             plan = ram_plan(args.ram_mib)
+            print("profile arithmetic only: static wt86047 carve-outs, "
+                  "not a measurement of the phone in hand")
             print(f"RAM        {_fmt_range(*plan['ram'])}")
             print(f"physBase   {plan['phys_base']:#010x}  memSize {plan['mem_size']:#x} "
                   f"({plan['mem_size'] >> 20} MiB)")

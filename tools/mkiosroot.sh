@@ -31,7 +31,7 @@
 # keybagd reads with /defaults/no-effaceable-storage (tools/mkadt.py).
 #
 # Capacity (measured on this device, do not re-derive by hand):
-#   GPT "userdata" = 0x2c11e7e00 bytes = 11,829,935,616 B = 11.0 GiB = 11742 MiB
+#   GPT "userdata" = 0x2c11e7e00 bytes = 11,829,935,616 B = 11.0 GiB = 11281.9 MiB
 #   first LBA 3670016. A larger image cannot be flashed; a much smaller one
 #   wastes the partition. 11200 MiB leaves room for the 1.06 fudge factor
 #   (catalog/extents B-tree, allocation bitmap, journal).
@@ -46,7 +46,7 @@
 # "system" partition, and 0031 turns rootrw=1 into a read-write root).
 set -euo pipefail
 
-MAX_MIB=${MAX_MIB:-14100}      # userdata 实测 0x37ADE7E00 = 14,946,303,488 B = 14,254 MiB
+MAX_MIB=${MAX_MIB:-14100}      # userdata 实测 0x37ADE7E00 = 14,946,303,488 B = 14253.9 MiB
 MEASURE=${MEASURE:-0}
 XATTR=${XATTR:-0}
 NOJOURNAL=${NOJOURNAL:-0}

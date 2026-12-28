@@ -50,7 +50,9 @@ def make_fdt(subtype=12, msm=((206, 0), (248, 0)), variants=(0x1000B, 0x1010B, 0
                   + node("secure_region@0",
                          prop("reg", cells(0, 0, 0, 0x6D00000))
                          + prop("label", b"secure_mem\0")))
-    root = node("", prop("model", b"Qualcomm Technologies, Inc. MSM 8916 QRD SKUI\0")
+    root = node("", prop("#address-cells", cells(2))
+                + prop("#size-cells", cells(2))
+                + prop("model", b"Qualcomm Technologies, Inc. MSM 8916 QRD SKUI\0")
                 + prop("compatible", b"qcom,msm8916-qrd-wt88047\0qcom,msm8916\0")
                 + prop("qcom,msm-id", cells(*[c for pair in msm for c in pair]))
                 + prop("qcom,board-id",
@@ -78,7 +80,13 @@ def make_gpt(parts):
         entries[i * 128:(i + 1) * 128] = e
     hdr = bytearray(512)
     hdr[:8] = b"EFI PART"
+    struct.pack_into("<I", hdr, 8, 0x00010000)   # revision 1.0
     struct.pack_into("<I", hdr, 12, 92)
+    # current=1, alternate, first_usable=34, last_usable: room for the
+    # 32-sector backup array + header after last usable.
+    last_usable = max([first + sectors - 1 for _n, first, sectors in parts]
+                      + [34])
+    struct.pack_into("<QQQQ", hdr, 24, 1, last_usable + 33, 34, last_usable)
     struct.pack_into("<Q", hdr, 72, 2)
     struct.pack_into("<III", hdr, 80, 128, 128, zlib.crc32(bytes(entries)) & 0xFFFFFFFF)
     struct.pack_into("<I", hdr, 16, zlib.crc32(bytes(hdr[:92])) & 0xFFFFFFFF)
@@ -181,9 +189,11 @@ class RamPlanTest(unittest.TestCase):
     def test_intruder_and_hole(self):
         bad = board.ram_plan(1024, extra_busy=[(0xB0000000, 0x100000, "x")])
         self.assertFalse(bad["ok"])
-        hole = board.ram_plan(1024, extra_busy=[
-            (board.SURNIA_HOLE[0], board.SURNIA_HOLE[1] - board.SURNIA_HOLE[0],
-             "tzlog")])
+        hole_busy = [(board.SURNIA_HOLE[0],
+                      board.SURNIA_HOLE[1] - board.SURNIA_HOLE[0], "tzlog")]
+        unverified = board.ram_plan(1024, extra_busy=hole_busy)
+        self.assertFalse(unverified["ok"])  # hook not verified: no pass
+        hole = board.ram_plan(1024, extra_busy=hole_busy, hole_hook=True)
         self.assertTrue(hole["ok"], hole["problems"])
         self.assertEqual(hole["hole"], board.SURNIA_HOLE)
 
@@ -224,6 +234,114 @@ class GptTest(unittest.TestCase):
         struct.pack_into("<II", img, 446 + 8, 2048, 100000)
         img[510:512] = b"\x55\xaa"
         self.assertTrue(board.check_mbr_sd_root(bytes(img))["ok"])
+
+
+class CodexReviewRegressionTest(unittest.TestCase):
+    """Regressions from the 2026-12-28 Codex GPT review (f38ec5a)."""
+
+    def test_gpt_partition_covering_metadata_rejected(self):
+        for first in (0, 2, 33):
+            with self.assertRaises(ValueError):
+                board.parse_gpt(make_gpt([("userdata", first, 2048)]))
+
+    def test_gpt_partition_beyond_disk_rejected(self):
+        blob = bytearray(make_gpt([("userdata", 100, 2048)]))
+        # Grow last_lba past last_usable, fixing the array CRC.
+        struct.pack_into("<Q", blob, 1024 + 40, 1 << 40)
+        entries = bytes(blob[1024:1024 + 128 * 128])
+        struct.pack_into("<I", blob, 512 + 88,
+                         zlib.crc32(entries) & 0xFFFFFFFF)
+        hdr = bytearray(blob[512:1024])
+        struct.pack_into("<I", hdr, 16, 0)
+        struct.pack_into("<I", blob, 512 + 16,
+                         zlib.crc32(bytes(hdr[:92])) & 0xFFFFFFFF)
+        with self.assertRaises(ValueError):
+            board.parse_gpt(bytes(blob))
+
+    def test_gpt_header_size_validated_before_crc(self):
+        blob = bytearray(make_gpt([("userdata", 100, 2048)]))
+        struct.pack_into("<I", blob, 512 + 12, 20)  # CRC would not cover fields
+        hdr = bytearray(blob[512:1024])
+        struct.pack_into("<I", hdr, 16, 0)
+        struct.pack_into("<I", blob, 512 + 16,
+                         zlib.crc32(bytes(hdr[:20])) & 0xFFFFFFFF)
+        with self.assertRaises(ValueError):
+            board.parse_gpt(bytes(blob))
+
+    def test_gpt_name_alias_rejected(self):
+        blob = make_gpt([("userdata", 100, 2048),
+                         ("userdata\u00e9", 100000, 2048)])
+        with self.assertRaises(ValueError):
+            board.parse_gpt(blob)
+        blob = make_gpt([("userdata\x00old", 100, 2048)])
+        with self.assertRaises(ValueError):
+            board.parse_gpt(blob)
+
+    def test_root_size_must_be_positive(self):
+        parts = board.parse_gpt(make_gpt([("userdata", 100, 2048)]))
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                board.root_partition_report(parts, root_bytes=bad)
+
+    def test_qcdt_match_without_dtb_rejected(self):
+        with self.assertRaises(ValueError):
+            board.parse_qcdt(struct.pack("<4sII", b"QCDT", 2, 0))
+        blob = bytearray(board.build_qcdt([make_fdt(12)]))
+        struct.pack_into("<I", blob, 12 + 20, 0)  # first entry size := 0
+        with self.assertRaises(ValueError):
+            board.parse_qcdt(bytes(blob))
+        with self.assertRaises(ValueError):
+            board.parse_qcdt(b"QCDT")  # short header: ValueError, not struct.error
+
+    def test_qcdt_duplicate_full_key_rejected(self):
+        blob = bytearray(board.build_qcdt([make_fdt(12)]))
+        # Copy entry 0 over entry 1 (same key, same span).
+        blob[12 + 24:12 + 48] = blob[12:12 + 24]
+        with self.assertRaises(ValueError):
+            board.parse_qcdt(bytes(blob))
+
+    def test_build_qcdt_input_validation(self):
+        with self.assertRaises(ValueError):
+            board.build_qcdt([])
+        with self.assertRaises(ValueError):
+            board.build_qcdt([make_fdt(12)], page=0)
+        # Zero padding past totalsize is trimmed, size stays logical.
+        blob = board.build_qcdt([make_fdt(12) + b"\0" * 2048])
+        _v, entries = board.parse_qcdt(blob)
+        self.assertEqual(entries[0]["size"], len(make_fdt(12)))
+
+    def test_ram_plan_input_validation(self):
+        for bad in (0, 512, 1025, 4096):
+            with self.assertRaises(ValueError):
+                board.ram_plan(bad)
+        with self.assertRaises(ValueError):
+            board.ram_plan(1024, extra_busy=[(0x90000000, -1, "x")])
+        # Zero-size range inside the window is not an intruder.
+        plan = board.ram_plan(1024, extra_busy=[(0xB0000000, 0, "x")])
+        self.assertTrue(plan["ok"], plan["problems"])
+
+    def test_mbr_inconsistent_slots_rejected(self):
+        img = bytearray(512)
+        img[446 + 4] = 0xAF
+        struct.pack_into("<II", img, 446 + 8, 2048, 100000)
+        img[510:512] = b"\x55\xaa"
+        bad_boot = bytearray(img); bad_boot[446] = 1
+        with self.assertRaises(ValueError):
+            board.check_mbr_sd_root(bytes(bad_boot))
+        half = bytearray(img); half[446 + 16 + 4] = 0x83  # typed, zero sectors
+        with self.assertRaises(ValueError):
+            board.check_mbr_sd_root(bytes(half))
+        huge = bytearray(img)
+        struct.pack_into("<I", huge, 446 + 12, 0xFFFFFFFF)
+        with self.assertRaises(ValueError):
+            board.check_mbr_sd_root(bytes(huge))
+
+    def test_fdt_memreserve_terminator_required(self):
+        blob = bytearray(make_fdt())
+        struct.pack_into(">QQ", blob, 40, 0x90000000, 0x1000)  # no terminator
+        with self.assertRaises(board.FdtError):
+            board.parse_fdt(bytes(blob))
+
 
 
 if __name__ == "__main__":
