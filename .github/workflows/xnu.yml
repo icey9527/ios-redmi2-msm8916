@@ -37,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
@@ -356,56 +356,6 @@ jobs:
           path: boot-kernel/
           if-no-files-found: error
           retention-days: 7
-
-      # outcome retains the original failure despite continue-on-error. Each
-      # fallback is independent, including after another fallback has failed.
-      # Build/test/patch failures are never ignored; failure of both upload
-      # services also fails the run. Links and archive hashes go in the summary.
-      - name: Upload build tree to GoFile after GitHub failure
-        id: gofile_buildtree
-        if: ${{ !cancelled() && steps.github_buildtree.outcome == 'failure' }}
-        run: bash tools/gofile-upload.sh buildtree.tgz
-
-      - name: Upload full kernel artifacts to GoFile after GitHub failure
-        id: gofile_kernel
-        if: ${{ !cancelled() && steps.github_kernel.outcome == 'failure' }}
-        run: |
-          archive="xnu-kernel-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tgz"
-          tar czf "$archive" -C out .
-          bash tools/gofile-upload.sh "$archive"
-
-      - name: Upload boot kernel to GoFile after GitHub failure
-        id: gofile_boot_kernel
-        if: ${{ !cancelled() && steps.github_boot_kernel.outcome == 'failure' }}
-        run: |
-          archive="xnu-boot-kernel-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tgz"
-          tar czf "$archive" -C boot-kernel .
-          bash tools/gofile-upload.sh "$archive"
-
-      # 把内核和编译日志推到 artifacts 分支，便于无 token 直接 git fetch 取回。
-      - name: Publish kernel and build log to the artifacts branch
-        if: always()
-        run: |
-          rm -rf publish && mkdir -p publish
-          # GitHub rejects any single file over 100 MB, and kernel.*.unstripped
-          # is well past that -- that is what killed the first publish attempt.
-          # Only ship the bootable (stripped) kernels and a gzipped log.
-          for f in boot-kernel/kernel.*; do
-            case "$f" in
-              *.unstripped|*.dSYM) continue ;;
-            esac
-            cp "$f" publish/ 2>/dev/null || true
-          done
-          [ -f build.log ] && gzip -9c build.log > publish/build.log.gz || true
-          ls -la publish || true
-          cd publish
-          git init -q .
-          git checkout -q -b artifacts
-          git config user.name  "xnu-ci"
-          git config user.email "xnu-ci@users.noreply.github.com"
-          git add -A
-          git commit -q -m "ci ${{ github.sha }} run ${{ github.run_id }} ${{ env.MACHINE_CONFIG }}/${{ env.KERNEL_CONFIG }}" || echo "nothing to publish"
-          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" artifacts
 
   graphics_userspace:
     if: ${{ inputs.userspace_only == 'true' || inputs.userspace_only == 'mesa' || inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
