@@ -112,6 +112,29 @@ class FdtTest(unittest.TestCase):
         self.assertEqual(fixed, {(b, s) for b, s, _ in board.WT88047_CARVEOUTS})
 
 
+class FdtStrictTest(unittest.TestCase):
+    def test_odd_pair_cells_rejected(self):
+        with self.assertRaises(board.FdtError):
+            board._pairs(struct.pack(">3I", 206, 0, 248))
+        with self.assertRaises(board.FdtError):
+            board._cells(b"\x00\x00\x01")
+
+    def test_truncated_prop_rejected(self):
+        blob = bytearray(make_fdt())
+        # Corrupt the first PROP length (root model) to overrun struct.
+        idx = bytes(blob).find(struct.pack(">I", 3))
+        struct.pack_into(">I", blob, idx + 4, 0x00FFFFFF)
+        with self.assertRaises(board.FdtError):
+            board.parse_fdt(bytes(blob))
+
+    def test_bad_string_offset_rejected(self):
+        blob = bytearray(make_fdt())
+        idx = bytes(blob).find(struct.pack(">I", 3))
+        struct.pack_into(">I", blob, idx + 8, 0x00FFFFFF)
+        with self.assertRaises(board.FdtError):
+            board.parse_fdt(bytes(blob))
+
+
 class QcdtTest(unittest.TestCase):
     def test_build_and_select(self):
         blob = board.build_qcdt([make_fdt(12), make_fdt(13)])
@@ -131,7 +154,7 @@ class QcdtTest(unittest.TestCase):
     def test_known_stock_keys(self):
         # The three stock DTBs must not collide with each other.
         keys = set()
-        for dtb in board.KNOWN_DTBS:
+        for dtb in board.KNOWN_DTB_IDENTITIES:
             for msm in dtb["msm_id"]:
                 for variant in dtb["board_id"]:
                     key = (msm, variant, dtb["subtype"])
@@ -185,6 +208,15 @@ class GptTest(unittest.TestCase):
         broken[600] ^= 0xFF
         with self.assertRaises(ValueError):
             board.parse_gpt(bytes(broken))
+
+    def test_duplicate_name_and_overlap_rejected(self):
+        blob = make_gpt([("userdata", 100, 2048), ("userdata", 100000, 2048)])
+        report = board.root_partition_report(board.parse_gpt(blob))
+        self.assertTrue(any("duplicate" in p for p in report["problems"]))
+        self.assertNotIn("userdata", report)
+        blob = make_gpt([("system", 100, 4096), ("userdata", 200, 2048)])
+        report = board.root_partition_report(board.parse_gpt(blob))
+        self.assertTrue(any("overlap" in p for p in report["problems"]))
 
     def test_mbr_sd_root(self):
         img = bytearray(512)

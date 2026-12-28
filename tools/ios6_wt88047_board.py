@@ -72,10 +72,16 @@ WT88047_CARVEOUTS = (
     (0x8C400000, 0x100000, "pstore_reserve_mem"),
 )
 
-# QCDT entries in the wt86047 stock boot.img (3 DTBs, dt_size 0xC6000).
-# (msm-id, board-id variant, subtype) per DTB; soc_rev comes from the
-# second cell of each qcom,msm-id pair.
-KNOWN_DTBS = (
+# DTB *identities* in the wt86047 stock boot.img (3 DTBs, dt_size
+# 0xC6000) -- NOT QCDT table entries.  Each identity is the pair-cell
+# properties of one DTB: qcom,msm-id pairs (id, soc_rev) and
+# qcom,board-id pairs (variant, subtype); soc_rev (second cell of each
+# msm-id pair) is not recorded here.  A QCDT v2 table expands each
+# identity into single-key entries (platform_id, variant_id, subtype,
+# soc_rev, offset, size) by cross product, so 3 DTBs correspond to far
+# more than 3 entries (12 + 12 + 2 = 26 keys at one soc_rev per id).
+# Carry the stock QCDT verbatim; never rebuild it from this list.
+KNOWN_DTB_IDENTITIES = (
     {"msm_id": (206, 248, 249, 250), "board_id": (0x1000B, 0x1010B, 0x3010B),
      "subtype": 12, "model": "MSM 8916 QRD SKUI"},
     {"msm_id": (206, 248, 249, 250), "board_id": (0x1000B, 0x1010B, 0x3010B),
@@ -83,6 +89,8 @@ KNOWN_DTBS = (
     {"msm_id": (239,), "board_id": (0x1000B, 0x2000B),
      "subtype": 11, "model": "MSM8939v3.0 QRD SKUK"},
 )
+# Back-compat alias; the old name invited reading these as QCDT entries.
+KNOWN_DTBS = KNOWN_DTB_IDENTITIES
 
 
 def _align(n, a):
@@ -109,45 +117,76 @@ def parse_fdt(blob):
         raise FdtError("not an FDT blob")
     (magic, total, off_struct, off_strings, off_rsv, _ver, _compat,
      _bootcpu, size_strings, size_struct) = struct.unpack_from(">10I", blob, 0)
-    if total > len(blob) or off_struct + size_struct > total:
-        raise FdtError("FDT totalsize/struct block out of bounds")
+    if total > len(blob) or total < 40:
+        raise FdtError("FDT totalsize out of bounds")
+    for what, off, size in (("struct", off_struct, size_struct),
+                            ("strings", off_strings, size_strings)):
+        if off > total or size > total - off:
+            raise FdtError(f"FDT {what} block out of bounds")
+    if off_rsv > total or off_rsv % 8:
+        raise FdtError("FDT memreserve offset out of bounds")
     strings = blob[off_strings:off_strings + size_strings]
 
     def string(off):
+        if off >= len(strings):
+            raise FdtError("string offset outside strings block")
         end = strings.find(b"\0", off)
         if end < 0:
-            raise FdtError("bad string offset")
+            raise FdtError("unterminated string in strings block")
         return strings[off:end].decode("utf-8", "replace")
 
     info = {"model": "", "compatible": [], "msm_id": [], "board_id": [],
             "ram": [], "carveouts": [], "dynamic": [], "initrd": None,
             "bootargs": "", "totalsize": total}
     path, props = [], []
+    struct_end = off_struct + size_struct
     pos = off_struct
-    while pos < off_struct + size_struct:
+    ended = False
+    while pos < struct_end:
+        if pos + 4 > struct_end:
+            raise FdtError("truncated FDT token")
         tok, = struct.unpack_from(">I", blob, pos)
         pos += 4
         if tok == 1:  # BEGIN_NODE
-            end = blob.find(b"\0", pos)
+            end = blob.find(b"\0", pos, struct_end)
+            if end < 0:
+                raise FdtError("BEGIN_NODE name not NUL-terminated in struct block")
             path.append(blob[pos:end].decode("utf-8", "replace"))
             props.append({})
             pos = (end + 4) & ~3
+            if pos > struct_end:
+                raise FdtError("BEGIN_NODE overruns struct block")
         elif tok == 2:  # END_NODE
+            if not props:
+                raise FdtError("END_NODE without BEGIN_NODE")
             node_props = props.pop()
             name = path.pop()
             parent = "/" + "/".join(p for p in path if p)
             _fdt_node(info, parent, name, node_props)
         elif tok == 3:  # PROP
+            if not props:
+                raise FdtError("PROP outside any node")
+            if pos + 8 > struct_end:
+                raise FdtError("truncated PROP header")
             ln, name_off = struct.unpack_from(">II", blob, pos)
             pos += 8
+            if ln > struct_end - pos:
+                raise FdtError("PROP value overruns struct block")
             props[-1][string(name_off)] = blob[pos:pos + ln]
             pos = (pos + ln + 3) & ~3
+            if pos > struct_end:
+                raise FdtError("PROP padding overruns struct block")
         elif tok == 4:  # NOP
             pass
         elif tok == 9:  # END
+            ended = True
             break
         else:
             raise FdtError(f"bad FDT token {tok} at {pos - 4:#x}")
+    if not ended:
+        raise FdtError("struct block ends without FDT_END")
+    if props:
+        raise FdtError("unclosed FDT node at FDT_END")
     # memreserve map
     pos = off_rsv
     while pos + 16 <= total:
@@ -160,18 +199,26 @@ def parse_fdt(blob):
 
 
 def _cells(raw):
-    return list(struct.unpack(">%dI" % (len(raw) // 4), raw[:len(raw) // 4 * 4]))
+    if len(raw) % 4:
+        raise FdtError(f"cell property length {len(raw)} is not a multiple of 4")
+    return list(struct.unpack(">%dI" % (len(raw) // 4), raw))
 
 
 def _pairs(raw):
     c = _cells(raw)
-    return [(c[i], c[i + 1]) for i in range(0, len(c) - 1, 2)]
+    if len(c) % 2:
+        raise FdtError(f"pair-cell property has odd cell count {len(c)}; "
+                       "refusing to silently drop the trailing cell")
+    return [(c[i], c[i + 1]) for i in range(0, len(c), 2)]
 
 
 def _regs(raw, ac=2, sc=2):
     c = _cells(raw)
     out = []
     step = ac + sc
+    if len(c) % step:
+        raise FdtError(f"reg property has {len(c)} cells, not a multiple "
+                       f"of address+size cells ({step})")
     for i in range(0, len(c) - step + 1, step):
         base = 0
         for v in c[i:i + ac]:
@@ -342,8 +389,8 @@ def ram_plan(ram_mib, carveouts=WT88047_CARVEOUTS, extra_busy=()):
         notes.append(
             f"{(ram_end - 0xC0000000) >> 20} MiB above 0xC0000000 unused by the "
             "32-bit kernel window (identity-section rule caps memSize < "
-            "0x20000000); candidate space for a RAM disk / GPU pool only "
-            "after LK's fastboot scratch address on this phone is known")
+            "0x20000000); not a confirmed GPU/RAM-disk pool: LK fastboot "
+            "scratch, dynamic CMA placement and shim payload are unmeasured")
     low_free = []
     cur = DRAM_BASE
     for b, s, _what in sorted(busy):
@@ -392,6 +439,8 @@ def parse_gpt(blob):
         if e[:16] == b"\0" * 16:
             continue
         first, last = struct.unpack_from("<QQ", e, 32)
+        if last < first:
+            raise ValueError(f"GPT partition entry {i} has last_lba < first_lba")
         name = e[56:128].decode("utf-16-le", "replace").rstrip("\0")
         parts.append({"name": name, "first_lba": first, "last_lba": last,
                       "sectors": last - first + 1,
@@ -415,8 +464,24 @@ def root_partition_report(parts, root_bytes=None):
     (which waits for Content "Apple_HFS", as the surnia SD card's MBR
     type 0xAF provides); that is reported, not papered over.
     """
-    by_name = {p["name"]: p for p in parts}
     out = {"partitions": parts, "problems": [], "notes": []}
+    by_name = {}
+    for part in parts:
+        if part["name"] in by_name:
+            out["problems"].append(
+                f"duplicate GPT partition name {part['name']!r}: refusing "
+                "to guess which entry is meant")
+        else:
+            by_name[part["name"]] = part
+    ordered = sorted(parts, key=lambda p: p["first_lba"])
+    for prev, cur in zip(ordered, ordered[1:]):
+        if cur["first_lba"] <= prev["last_lba"]:
+            out["problems"].append(
+                f"GPT partitions {prev['name']!r} and {cur['name']!r} "
+                f"overlap (LBA {prev['first_lba']}..{prev['last_lba']} vs "
+                f"{cur['first_lba']}..{cur['last_lba']})")
+    if out["problems"]:
+        return out
     ud = by_name.get("userdata")
     if ud is None:
         out["problems"].append("no GPT partition named userdata")
@@ -435,8 +500,11 @@ def root_partition_report(parts, root_bytes=None):
     if sys_part is not None:
         out["system"] = sys_part
         out["notes"].append(
-            "system holds the iOS 16 console-log ring in its first 32769 "
-            "sectors; do not erase or reuse it for iOS 6")
+            "system reportedly holds the iOS 16 console-log ring at its "
+            "start; the sector count (32769 = 16MiB+512B, possibly "
+            "32768+1 header sector) is UNVERIFIED -- confirm against the "
+            "iOS 16 fence/log-ring definition or a device dump before "
+            "erasing or reusing any of system for iOS 6")
     return out
 
 
@@ -526,7 +594,9 @@ def main(argv=None):
             print(f"plog       {_fmt_range(*plan['plog'])}")
             for b, s in plan["low_free"]:
                 print(f"low free   {_fmt_range(b, s)} "
-                      "(carve-outs only; shim/DTB/payload still to subtract)")
+                      "(fixed carve-outs only; dynamic CMA pools, LK "
+                      "fastboot scratch and shim/DTB/payload not subtracted "
+                      "-- not directly usable as a GPU pool)")
             for note in plan["notes"]:
                 print(f"note: {note}")
             for problem in plan["problems"]:
